@@ -20,6 +20,7 @@
 #include <cstdarg>
 #include <algorithm>
 #include <cstdio>
+#include <optional>
 
 // All qDebug must be guarded by !silent. For qWarnings, only the most
 // fatal ones should be unconditional; warnings from external tool
@@ -58,7 +59,7 @@ static bool writeToFile(const QByteArray &buf, const QString &filename, FileType
     return true;
 }
 
-static QByteArray readFile(const QString &filename, FileType fileType)
+static QByteArray readFile(const QString &filename, FileType fileType, bool requireNonEmpty = false)
 {
     QFile f(filename);
     QIODevice::OpenMode flags = QIODevice::ReadOnly;
@@ -68,7 +69,16 @@ static QByteArray readFile(const QString &filename, FileType fileType)
         printError("Failed to open %s", qPrintable(filename));
         return QByteArray();
     }
-    return f.readAll();
+    const QByteArray buf = f.readAll();
+    if (requireNonEmpty) {
+        if (f.error() != QFileDevice::NoError) {
+            printError("Failed to read %s: %s", qPrintable(filename), qPrintable(f.errorString()));
+            return {};
+        }
+        if (buf.isEmpty())
+            printError("%s is empty", qPrintable(filename));
+    }
+    return buf;
 }
 
 static QString writeTemp(const QTemporaryDir &tempDir, const QString &filename, const QShaderCode &s, FileType fileType)
@@ -284,44 +294,45 @@ static void dump(const QShader &bs)
     }
 }
 
-static QShaderKey shaderKeyFromWhatSpec(const QString &what, QShader::Variant variant)
+static std::optional<QShaderKey> shaderKeyFromWhatSpec(QStringView what, QShader::Variant variant)
 {
-    const QStringList typeAndVersion = what.split(QLatin1Char(','), Qt::SkipEmptyParts);
-    if (typeAndVersion.size() < 2)
-        return {};
+    const qsizetype separator = what.indexOf(u',');
+    if (separator < 0)
+        return std::nullopt;
 
+    const QStringView type = what.first(separator);
     QShader::Source src;
-    if (typeAndVersion[0] == QLatin1String("spirv"))
+    if (type == QLatin1String("spirv"))
         src = QShader::SpirvShader;
-    else if (typeAndVersion[0] == QLatin1String("glsl"))
+    else if (type == QLatin1String("glsl"))
         src = QShader::GlslShader;
-    else if (typeAndVersion[0] == QLatin1String("hlsl"))
+    else if (type == QLatin1String("hlsl"))
         src = QShader::HlslShader;
-    else if (typeAndVersion[0] == QLatin1String("msl"))
+    else if (type == QLatin1String("msl"))
         src = QShader::MslShader;
-    else if (typeAndVersion[0] == QLatin1String("dxbc"))
+    else if (type == QLatin1String("dxbc"))
         src = QShader::DxbcShader;
-    else if (typeAndVersion[0] == QLatin1String("dxil"))
+    else if (type == QLatin1String("dxil"))
         src = QShader::DxilShader;
-    else if (typeAndVersion[0] == QLatin1String("metallib"))
+    else if (type == QLatin1String("metallib"))
         src = QShader::MetalLibShader;
-    else if (typeAndVersion[0] == QLatin1String("wgsl"))
+    else if (type == QLatin1String("wgsl"))
         src = QShader::WgslShader;
     else
-        return {};
+        return std::nullopt;
 
     QShaderVersion::Flags flags;
-    QString version = typeAndVersion[1];
-    if (version.endsWith(QLatin1String(" es"))) {
-        version = version.left(version.size() - 3);
-        flags |= QShaderVersion::GlslEs;
-    } else if (version.endsWith(QLatin1String("es"))) {
-        version = version.left(version.size() - 2);
+    QStringView version = what.sliced(separator + 1);
+    if (version.endsWith(QLatin1String("es"))) {
+        version.chop(2);
         flags |= QShaderVersion::GlslEs;
     }
-    const int ver = version.toInt();
+    bool ok = false;
+    const int ver = version.toInt(&ok);
+    if (!ok)
+        return std::nullopt;
 
-    return { src, { ver, flags }, variant };
+    return QShaderKey(src, QShaderVersion(ver, flags), variant);
 }
 
 static bool extract(const QShader &bs, const QString &what, QShader::Variant variant, const QString &outfn)
@@ -335,18 +346,26 @@ static bool extract(const QShader &bs, const QString &what, QShader::Variant var
         return true;
     }
 
-    const QShaderKey key = shaderKeyFromWhatSpec(what, variant);
-    const QShaderCode code = bs.shader(key);
-    if (code.shader().isEmpty())
+    const auto key = shaderKeyFromWhatSpec(what, variant);
+    if (!key) {
+        printError("Invalid extract spec '%s'", qPrintable(what));
         return false;
+    }
+
+    const QShaderCode code = bs.shader(*key);
+    if (code.shader().isEmpty()) {
+        printError("No shader matching '%s' (variant %s) found in the package",
+                   qPrintable(what), qPrintable(sourceVariantStr(variant)));
+        return false;
+    }
     if (!writeToFile(code.shader(), outfn, FileType::Binary))
         return false;
     if (!silent) {
         qDebug("%s %d%s code (variant %s) written to %s. Entry point is '%s'.",
-               qPrintable(sourceStr(key.source())),
-               key.sourceVersion().version(),
-               key.sourceVersion().flags().testFlag(QShaderVersion::GlslEs) ? " es" : "",
-               qPrintable(sourceVariantStr(key.sourceVariant())),
+               qPrintable(sourceStr(key->source())),
+               key->sourceVersion().version(),
+               key->sourceVersion().flags().testFlag(QShaderVersion::GlslEs) ? " es" : "",
+               qPrintable(sourceVariantStr(key->sourceVariant())),
                qPrintable(outfn), code.entryPoint().constData());
     }
     return true;
@@ -360,16 +379,18 @@ static bool addOrReplace(const QShader &shaderPack,
 {
     QShader workShaderPack = shaderPack;
     for (const QString &what : whatList) {
-        const QStringList spec = what.split(QLatin1Char(','), Qt::SkipEmptyParts);
-        if (spec.size() < 3) {
+        const qsizetype fileSeparator = what.lastIndexOf(u',');
+        const auto key = fileSeparator >= 0
+                ? shaderKeyFromWhatSpec(QStringView(what).first(fileSeparator), variant)
+                : std::nullopt;
+        if (!key || fileSeparator == what.size() - 1) {
             printError("Invalid replace spec '%s'", qPrintable(what));
             return false;
         }
 
-        const QShaderKey key = shaderKeyFromWhatSpec(what, variant);
-        const QString fn = spec[2];
+        const QString fn = what.sliced(fileSeparator + 1);
 
-        const QByteArray buf = readFile(fn, FileType::Binary);
+        const QByteArray buf = readFile(fn, FileType::Binary, /*requireNonEmpty=*/true);
         if (buf.isEmpty())
             return false;
 
@@ -377,14 +398,14 @@ static bool addOrReplace(const QShader &shaderPack,
         // replacing and adding using the same qsb -r ... syntax.
 
         const QShaderCode code(buf, QByteArrayLiteral("main"));
-        workShaderPack.setShader(key, code);
+        workShaderPack.setShader(*key, code);
 
         if (!silent) {
             qDebug("Replaced %s %d%s (variant %s) with %s. Entry point is 'main'.",
-                   qPrintable(sourceStr(key.source())),
-                   key.sourceVersion().version(),
-                   key.sourceVersion().flags().testFlag(QShaderVersion::GlslEs) ? " es" : "",
-                   qPrintable(sourceVariantStr(key.sourceVariant())),
+                   qPrintable(sourceStr(key->source())),
+                   key->sourceVersion().version(),
+                   key->sourceVersion().flags().testFlag(QShaderVersion::GlslEs) ? " es" : "",
+                   qPrintable(sourceVariantStr(key->sourceVariant())),
                    qPrintable(fn));
         }
     }
@@ -399,16 +420,20 @@ static bool remove(const QShader &shaderPack,
 {
     QShader workShaderPack = shaderPack;
     for (const QString &what : whatList) {
-        const QShaderKey key = shaderKeyFromWhatSpec(what, variant);
-        if (!workShaderPack.availableShaders().contains(key))
+        const auto key = shaderKeyFromWhatSpec(what, variant);
+        if (!key) {
+            printError("Invalid erase spec '%s'", qPrintable(what));
+            return false;
+        }
+        if (!workShaderPack.availableShaders().contains(*key))
             continue;
-        workShaderPack.removeShader(key);
+        workShaderPack.removeShader(*key);
         if (!silent) {
             qDebug("Removed %s %d%s (variant %s).",
-                   qPrintable(sourceStr(key.source())),
-                   key.sourceVersion().version(),
-                   key.sourceVersion().flags().testFlag(QShaderVersion::GlslEs) ? " es" : "",
-                   qPrintable(sourceVariantStr(key.sourceVariant())));
+                   qPrintable(sourceStr(key->source())),
+                   key->sourceVersion().version(),
+                   key->sourceVersion().flags().testFlag(QShaderVersion::GlslEs) ? " es" : "",
+                   qPrintable(sourceVariantStr(key->sourceVariant())));
         }
     }
     return writeToFile(workShaderPack.serialized(qsbVersion), outfn, FileType::Binary);
@@ -731,34 +756,34 @@ int main(int argc, char **argv)
                 || cmdLineParser.isSet(replaceOption)
                 || cmdLineParser.isSet(eraseOption))
         {
-            QByteArray buf = readFile(fn, FileType::Binary);
-            if (!buf.isEmpty()) {
-                QShader bs = QShader::fromSerialized(buf);
-                if (bs.isValid()) {
-                    QShader::Variant variant = QShader::StandardShader;
-                    if (cmdLineParser.isSet(batchableOption))
-                        variant = QShader::BatchableVertexShader;
-                    else if (cmdLineParser.isSet(mslArgBufOption))
-                        variant = QShader::ArgumentBufferShader;
-                    if (cmdLineParser.isSet(dumpOption)) {
-                        dump(bs);
-                    } else if (cmdLineParser.isSet(extractOption)) {
-                        if (cmdLineParser.isSet(outputOption)) {
-                            if (!extract(bs, cmdLineParser.value(extractOption), variant, cmdLineParser.value(outputOption)))
-                                return 1;
-                        } else {
-                            printError("No output file specified");
-                        }
-                    } else if (cmdLineParser.isSet(replaceOption)) {
-                        if (!addOrReplace(bs, cmdLineParser.values(replaceOption), variant, fn, qsbVersion))
-                            return 1;
-                    } else if (cmdLineParser.isSet(eraseOption)) {
-                        if (!remove(bs, cmdLineParser.values(eraseOption), variant, fn, qsbVersion))
-                            return 1;
-                    }
-                } else {
-                    printError("Failed to deserialize %s (or the shader pack is empty)", qPrintable(fn));
+            const QByteArray buf = readFile(fn, FileType::Binary, /*requireNonEmpty=*/true);
+            if (buf.isEmpty())
+                return 1;
+            const QShader bs = QShader::fromSerialized(buf);
+            if (!bs.isValid()) {
+                printError("Failed to deserialize %s (or the shader pack is empty)", qPrintable(fn));
+                return 1;
+            }
+            QShader::Variant variant = QShader::StandardShader;
+            if (cmdLineParser.isSet(batchableOption))
+                variant = QShader::BatchableVertexShader;
+            else if (cmdLineParser.isSet(mslArgBufOption))
+                variant = QShader::ArgumentBufferShader;
+            if (cmdLineParser.isSet(dumpOption)) {
+                dump(bs);
+            } else if (cmdLineParser.isSet(extractOption)) {
+                if (!cmdLineParser.isSet(outputOption)) {
+                    printError("No output file specified");
+                    return 1;
                 }
+                if (!extract(bs, cmdLineParser.value(extractOption), variant, cmdLineParser.value(outputOption)))
+                    return 1;
+            } else if (cmdLineParser.isSet(replaceOption)) {
+                if (!addOrReplace(bs, cmdLineParser.values(replaceOption), variant, fn, qsbVersion))
+                    return 1;
+            } else if (cmdLineParser.isSet(eraseOption)) {
+                if (!remove(bs, cmdLineParser.values(eraseOption), variant, fn, qsbVersion))
+                    return 1;
             }
             continue;
         }
